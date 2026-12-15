@@ -1,9 +1,29 @@
 import Decimal from 'decimal.js';
-import type { OraclePrices } from '@kamino-finance/scope-sdk/dist/@codegen/scope/accounts/oraclePrices';
+import type { OracleMappings, OraclePrices } from '@kamino-finance/scope-sdk/dist/@codegen/scope/accounts';
 import { CollateralInfo } from '../@codegen/kliquidity/types';
 import { Address } from '@solana/kit';
 
+export type PriceObservation = {
+  price: Decimal | null;
+  rawPrice: Decimal | null;
+  status: 'live' | 'stale' | 'circuitBreaker' | 'zero' | 'missing';
+  source: 'scope' | 'fallback' | null;
+  timestamp: bigint;
+  lastUpdatedSlot: bigint;
+};
+export type StrategyPriceOptions = {
+  nowSeconds?: bigint;
+  twapPrices?: ReadonlyMap<Address, Decimal>;
+  mappings?: ReadonlyMap<Address, OracleMappings>;
+};
+export type KaminoPricesWithStatus = KaminoPrices & {
+  observations: { spot: Map<Address, PriceObservation>; twap: Map<Address, PriceObservation> };
+};
+
 export interface EnrichedScopePrice {
+  status?: PriceObservation['status'];
+  source?: PriceObservation['source'];
+  rawPrice?: Decimal | null;
   /**
    * Price in USD
    */

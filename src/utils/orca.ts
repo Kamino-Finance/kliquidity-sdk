@@ -29,7 +29,7 @@ import { getRemoveLiquidityQuote } from './whirlpools';
 import { FullBPS } from './CreationParameters';
 import { fetchMaybeTickArray, getTickArrayAddress } from '@orca-so/whirlpools-client';
 import { sleep } from './utils';
-import { ZERO } from './math';
+import { positivePrice } from './strategyPrice';
 
 export const defaultSlippagePercentageBPS = 10;
 const addressEncoder = getAddressEncoder();
@@ -49,14 +49,14 @@ function estimateRewardApr(
   tokenPrices: Map<Address, Decimal>
 ) {
   const { mint } = reward;
-  const rewardTokenPrice = tokenPrices.get(address(mint));
+  if (typeof reward.emissionsPerSecond !== 'string' || !Number.isFinite(Number(reward.emissionsPerSecond)))
+    return undefined;
   const emissionsPerSecond = new Decimal(reward.emissionsPerSecond).div(new Decimal(10).pow(rewardTokenDecimals));
-  if (emissionsPerSecond.eq(ZERO) || !rewardTokenPrice) {
-    return 0;
-  }
-
-  const res = emissionsPerSecond.mul(SECONDS_PER_YEAR).mul(rewardTokenPrice).div(concentratedValue).toNumber();
-  return res;
+  if (emissionsPerSecond.isZero()) return 0;
+  const rewardTokenPrice = tokenPrices.get(address(mint));
+  if (!positivePrice(emissionsPerSecond) || !positivePrice(rewardTokenPrice)) return undefined;
+  const apr = emissionsPerSecond.mul(SECONDS_PER_YEAR).mul(rewardTokenPrice).div(concentratedValue).toNumber();
+  return Number.isFinite(apr) ? apr : undefined;
 }
 
 export async function getTickArray(
@@ -201,12 +201,20 @@ export function estimateAprsForPriceRange(
   tickLowerIndex: number,
   tickUpperIndex: number,
   rewardsDecimals: Map<Address, number>
-): EstimatedAprs {
+): EstimatedAprs | undefined {
   const tokenPriceA = tokenPrices.get(address(pool.tokenMintA));
   const tokenPriceB = tokenPrices.get(address(pool.tokenMintB));
 
-  if (!fees24h || !tokenPriceA || !tokenPriceB || tickLowerIndex >= tickUpperIndex) {
-    return ZERO_APR;
+  if (
+    !Number.isFinite(fees24h) ||
+    fees24h < 0 ||
+    !positivePrice(tokenPriceA) ||
+    !positivePrice(tokenPriceB) ||
+    tickLowerIndex >= tickUpperIndex ||
+    BigInt(pool.liquidity) <= 0n ||
+    BigInt(pool.sqrtPrice) <= 0n
+  ) {
+    return undefined;
   }
 
   // Value of liquidity if the entire liquidity were concentrated between tickLower/Upper
@@ -224,17 +232,18 @@ export function estimateAprsForPriceRange(
   const tokenValueB = getTokenValue(minTokenB, pool.tokenB.decimals, tokenPriceB);
   const concentratedValue = tokenValueA.add(tokenValueB);
 
+  if (!positivePrice(concentratedValue)) return undefined;
   const feesPerYear = new Decimal(fees24h).mul(365).div(new Decimal(10).pow(6)); // scale from lamports of USDC to tokens
   const feeApr = feesPerYear.div(concentratedValue).toNumber();
 
-  const rewards = pool.rewards.map((reward) => {
-    if (rewardsDecimals.has(address(reward.mint))) {
-      return estimateRewardApr(reward, rewardsDecimals.get(address(reward.mint))!, concentratedValue, tokenPrices);
-    } else {
-      return 0;
-    }
-  });
-
+  if (!Number.isFinite(feeApr)) return undefined;
+  const rewards: number[] = [];
+  for (const reward of pool.rewards) {
+    const decimals = rewardsDecimals.get(address(reward.mint));
+    const apr = decimals === undefined ? 0 : estimateRewardApr(reward, decimals, concentratedValue, tokenPrices);
+    if (apr === undefined) return undefined;
+    rewards.push(apr);
+  }
   return { fee: feeApr, rewards };
 }
 

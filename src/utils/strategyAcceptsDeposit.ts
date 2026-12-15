@@ -35,7 +35,10 @@ export type PrefetchedDepositCheckState = {
   globalConfig?: GlobalConfig;
   /** Collateral infos of the global config. Only read when the oracle prices are missing. */
   collateralInfos?: CollateralInfo[];
-  /** Strategy balances, as returned by `getStrategyShareData`. Covers pool price and oracle prices. */
+  /**
+   * Strategy balances, as returned by `getStrategyShareData`. Covers pool price and oracle prices. The oracle
+   * prices come from the raw observations, so a fallback price never counts as an oracle price.
+   */
   balances?: StrategyBalances;
   /** Current pool price, in whole token B per whole token A. Takes precedence over `balances`. */
   poolPrice?: Decimal;

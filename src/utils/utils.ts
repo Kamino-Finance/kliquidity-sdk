@@ -262,7 +262,8 @@ export function sqrtPriceToPrice(sqrtPrice: bigint, dexNo: number, decimalsA: nu
   throw new Error(`Got invalid dex number ${dex}`);
 }
 
-// Zero is not a valid TWAP component as that indicates the SOL price
+// Zero is not a valid TWAP component as that indicates the SOL price. The program drops it at any
+// position of a TWAP chain and deployed chains are padded with it, for example [62, 0, 0, 0].
 export function stripTwapZeros(chain: number[]): number[] {
   return chain.filter((component) => component > 0);
 }

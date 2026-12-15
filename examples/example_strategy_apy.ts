@@ -19,17 +19,21 @@ import { getConnection } from './utils/connection';
   // APR/APY breakdown
   const aprApy = await kamino.getStrategyAprApy(strategyAddress);
   console.log('=== APR / APY ===');
-  console.log('Total APR:', aprApy.totalApr.toString());
-  console.log('Fee APR:', aprApy.feeApr.toString());
-  console.log('Total APY:', aprApy.totalApy.toString());
-  console.log('Fee APY:', aprApy.feeApy.toString());
-  console.log('Strategy out of range:', aprApy.strategyOutOfRange);
+  if (aprApy) {
+    console.log('Total APR:', aprApy.totalApr.toString());
+    console.log('Fee APR:', aprApy.feeApr.toString());
+    console.log('Total APY:', aprApy.totalApy.toString());
+    console.log('Fee APY:', aprApy.feeApy.toString());
+    console.log('Strategy out of range:', aprApy.strategyOutOfRange);
 
-  if (aprApy.rewardsApr.length > 0) {
-    console.log('\n=== Reward APRs ===');
-    aprApy.rewardsApr.forEach((r, i) => {
-      console.log(`  Reward ${i} APR:`, r.toString());
-    });
+    if (aprApy.rewardsApr.length > 0) {
+      console.log('\n=== Reward APRs ===');
+      aprApy.rewardsApr.forEach((r, i) => {
+        console.log(`  Reward ${i} APR:`, r.toString());
+      });
+    }
+  } else {
+    console.log('APR and APY are unavailable.');
   }
 
   // Position range

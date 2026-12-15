@@ -1,6 +1,8 @@
 import Decimal from 'decimal.js';
+import type { StrategyPricesWithStatus } from './StrategyPrices';
 
 export type PriceData = {
+  observations?: StrategyPricesWithStatus['observations'];
   // Price of token A in USD, null if the price cannot be calculated
   aPrice: Decimal | null;
   // Price of token B in USD, null if the price cannot be calculated
@@ -15,7 +17,7 @@ export type PriceData = {
   upperPrice: Decimal;
   // Current price, in token B per token A
   poolPrice: Decimal;
-  twapPrice: Decimal | null;
+  twapPrice: Decimal | null | undefined;
   // Threshold prices when strategy should rebalance, in token B per token A
   lowerResetPrice: Decimal | null;
   upperResetPrice: Decimal | null;

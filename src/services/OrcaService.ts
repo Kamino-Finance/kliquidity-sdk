@@ -22,6 +22,7 @@ import {
 import { WHIRLPOOL_PROGRAM_ADDRESS } from '../@codegen/whirlpools/programs';
 import { CollateralInfo } from '../@codegen/kliquidity/types';
 import { KaminoPrices } from '../models';
+import { positivePrice } from '../utils/strategyPrice';
 import { priceToTickIndex } from '@orca-so/whirlpools-core';
 import { Logger } from '../utils/Logger';
 
@@ -31,15 +32,6 @@ function toOptionalAddress(value: Base58EncodedBytes | string | undefined | null
   }
 
   return address(value.toString());
-}
-
-function setRequiredTokenPrice(tokensPrices: Map<Address, Decimal>, prices: KaminoPrices, mint: Address): void {
-  const price = prices.spot[mint]?.price;
-  if (!price) {
-    throw new Error(`Could not get token ${mint} price`);
-  }
-
-  tokensPrices.set(mint, price);
 }
 
 function setOptionalTokenPrice(
@@ -53,7 +45,7 @@ function setOptionalTokenPrice(
   }
 
   const price = prices.spot[mint]?.price;
-  if (price) {
+  if (positivePrice(price)) {
     tokensPrices.set(mint, price);
   } else {
     logger.error(`Could not get optional token ${mint} price`);
@@ -222,48 +214,16 @@ export class OrcaService {
   ): Map<Address, Decimal> {
     const tokensPrices: Map<Address, Decimal> = new Map();
 
-    const tokenA = collateralInfos[Number(strategy.tokenACollateralId)];
-    const tokenB = collateralInfos[Number(strategy.tokenBCollateralId)];
-    const rewardToken0 = collateralInfos[Number(strategy.reward0CollateralId)];
-    const rewardToken1 = collateralInfos[Number(strategy.reward1CollateralId)];
-    const rewardToken2 = collateralInfos[Number(strategy.reward2CollateralId)];
-
-    const aPrice = prices.spot[tokenA.mint.toString()];
-    const bPrice = prices.spot[tokenB.mint.toString()];
-    const reward0Price =
-      Number(strategy.reward0Decimals) !== 0 && rewardToken0 ? prices.spot[rewardToken0.mint.toString()] : null;
-    const reward1Price =
-      Number(strategy.reward1Decimals) !== 0 && rewardToken1 ? prices.spot[rewardToken1.mint.toString()] : null;
-    const reward2Price =
-      Number(strategy.reward2Decimals) !== 0 && rewardToken2 ? prices.spot[rewardToken2.mint.toString()] : null;
-
-    const mintA = address(strategy.tokenAMint.toString());
-    const mintB = address(strategy.tokenBMint.toString());
-    const reward0 = this.getStrategyRewardMint(strategy, collateralInfos, 0);
-    const reward1 = this.getStrategyRewardMint(strategy, collateralInfos, 1);
-    const reward2 = this.getStrategyRewardMint(strategy, collateralInfos, 2);
-
-    tokensPrices.set(mintA, aPrice.price);
-    tokensPrices.set(mintB, bPrice.price);
-    if (reward0Price !== null && reward0) {
-      if (reward0Price) {
-        tokensPrices.set(reward0, reward0Price.price);
-      } else {
-        this._logger.error(`Could not get strategy reward0 token ${reward0} price`);
-      }
-    }
-    if (reward1Price !== null && reward1) {
-      if (reward1Price) {
-        tokensPrices.set(reward1, reward1Price.price);
-      } else {
-        this._logger.error(`Could not get strategy reward1 token ${reward1} price`);
-      }
-    }
-    if (reward2Price !== null && reward2) {
-      if (reward2Price) {
-        tokensPrices.set(reward2, reward2Price.price);
-      } else {
-        this._logger.error(`Could not get strategy reward2 token ${reward2} price`);
+    setOptionalTokenPrice(tokensPrices, prices, strategy.tokenAMint, this._logger);
+    setOptionalTokenPrice(tokensPrices, prices, strategy.tokenBMint, this._logger);
+    for (const index of [0, 1, 2] as const) {
+      if (strategy[`reward${index}Decimals`] !== 0n) {
+        setOptionalTokenPrice(
+          tokensPrices,
+          prices,
+          this.getStrategyRewardMint(strategy, collateralInfos, index),
+          this._logger
+        );
       }
     }
 
@@ -272,8 +232,8 @@ export class OrcaService {
 
   private getPoolTokensPrices(pool: WhirlpoolAPIResponse, prices: KaminoPrices): Map<Address, Decimal> {
     const tokensPrices: Map<Address, Decimal> = new Map();
-    setRequiredTokenPrice(tokensPrices, prices, address(pool.tokenMintA.toString()));
-    setRequiredTokenPrice(tokensPrices, prices, address(pool.tokenMintB.toString()));
+    setOptionalTokenPrice(tokensPrices, prices, address(pool.tokenMintA), this._logger);
+    setOptionalTokenPrice(tokensPrices, prices, address(pool.tokenMintB), this._logger);
     setOptionalTokenPrice(tokensPrices, prices, this.getPoolRewardMint(pool, 0), this._logger);
     setOptionalTokenPrice(tokensPrices, prices, this.getPoolRewardMint(pool, 1), this._logger);
     setOptionalTokenPrice(tokensPrices, prices, this.getPoolRewardMint(pool, 2), this._logger);
@@ -285,7 +245,7 @@ export class OrcaService {
     strategy: WhirlpoolStrategy,
     collateralInfos: CollateralInfo[],
     prices: KaminoPrices
-  ): Promise<WhirlpoolAprApy> {
+  ): Promise<WhirlpoolAprApy | undefined> {
     const position = unwrapAccount(await fetchMaybePosition(this._rpc, strategy.position));
     if (!position) {
       throw new Error(`Position ${strategy.position.toString()} does not exist`);
@@ -332,6 +292,7 @@ export class OrcaService {
       rewardsDecimals
     );
 
+    if (!apr) return undefined;
     const totalApr = sumAprComponents(apr.fee, apr.rewards);
     const feeApr = new Decimal(apr.fee);
     const rewardsApr = apr.rewards.map((r) => new Decimal(r));
@@ -413,12 +374,13 @@ export class OrcaService {
     priceUpper: Decimal,
     prices: KaminoPrices,
     rewardsDecimals: Map<Address, number>
-  ): Promise<WhirlpoolAprApy> {
+  ): Promise<WhirlpoolAprApy | undefined> {
     const pool = await this.getOrcaWhirlpool(poolPubkey);
     if (!pool) {
       throw Error(`Could not get orca pool data for ${poolPubkey}`);
     }
 
+    if (!positivePrice(priceLower) || !positivePrice(priceUpper) || !priceUpper.gt(priceLower)) return undefined;
     let strategyOutOfRange = false;
     if (priceLower.gt(new Decimal(pool.price)) || priceUpper.lt(new Decimal(pool.price))) {
       strategyOutOfRange = true;
@@ -461,6 +423,7 @@ export class OrcaService {
       rewardsDecimals
     );
 
+    if (!apr) return undefined;
     const totalApr = sumAprComponents(apr.fee, apr.rewards);
     const feeApr = new Decimal(apr.fee);
     const rewardsApr = apr.rewards.map((r) => new Decimal(r));

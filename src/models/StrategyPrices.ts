@@ -1,3 +1,4 @@
+import type { PriceObservation } from './EnrichedScopePrice';
 import Decimal from 'decimal.js';
 
 export type StrategyPrices = {
@@ -8,4 +9,8 @@ export type StrategyPrices = {
   reward2Price: Decimal | null;
   aTwapPrice: Decimal | null;
   bTwapPrice: Decimal | null;
+};
+
+export type StrategyPricesWithStatus = StrategyPrices & {
+  observations: Record<keyof StrategyPrices, PriceObservation>;
 };

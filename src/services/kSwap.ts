@@ -121,7 +121,12 @@ export const getTokensPrices = async (
       }
       try {
         const data = JSON.parse(responseBody) as KSwapBatchPriceResponse;
-        if (data.success === false || !data.data) {
+        if (
+          typeof data?.success !== 'boolean' ||
+          !data.data ||
+          typeof data.data !== 'object' ||
+          Array.isArray(data.data)
+        ) {
           logger.error(`Unexpected tokens batch price response. URL: ${url}. Response body: ${responseBody}`);
           return { batch, data: null };
         }
@@ -137,17 +142,20 @@ export const getTokensPrices = async (
   for (const { batch, data } of results) {
     for (const token of batch) {
       const tokenData = data?.data[token];
-      if (tokenData && tokenData.value !== null && tokenData.value !== undefined) {
+      if (
+        tokenData &&
+        tokenData.isScaledUiToken !== true &&
+        tokenData.value !== null &&
+        tokenData.value !== undefined
+      ) {
         try {
           const price = new Decimal(tokenData.value);
-          prices.set(token, price);
+          if (price.isFinite() && price.gt(0)) prices.set(token, price);
         } catch (error) {
-          logger.error(`Failed to parse price for token, setting to 0: ${token}:`, error);
-          prices.set(token, new Decimal(0));
+          logger.error(`Failed to parse price for token: ${token}:`, error);
         }
       } else {
-        logger.warn(`No price data available for token ${token}, setting to 0`);
-        prices.set(token, new Decimal(0));
+        logger.warn(`No price data available for token ${token}`);
       }
     }
   }

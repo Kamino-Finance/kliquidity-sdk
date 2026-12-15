@@ -4,6 +4,23 @@
 
 Typescript SDK for integrating with **Kamino Liquidity** (automated CLMM vaults) on Solana. Kamino manages concentrated liquidity positions across Orca Whirlpools, Raydium CLMM, and Meteora DLMM, handling automatic rebalancing, fee compounding, and reward collection.
 
+## Strategy price observations
+
+`getStrategyPrices` returns the observed Scope status, raw USD price, slot, timestamp and selected source for each token, TWAP and reward in `observations`. `getAllPrices` returns the same observations indexed by mint in separate spot and TWAP maps. A published zero remains available as zero. A missing reading has a null raw price. Expired and future-dated readings have status `stale`. With the feed's mapping account in the `mappings` option, a fresh zero Conditional or CanaryBreakers used directly as a chain link has status `circuitBreaker`. A zero MultiplicationChain has status `zero` even when a guard inside it is zero: the stored product keeps only its sources' oldest slot, so it cannot show which input zeroed it.
+
+```typescript
+const prices = await kamino.getStrategyPrices(strategy, collateralInfos, scopeFeeds, spotFallbacks, {
+  twapPrices: twapFallbacks,
+});
+const { price, rawPrice, source, status } = prices.observations.aPrice;
+```
+
+A positive supplied fallback fills an unavailable price and preserves its observed status. The disabled-token service retains its existing automatic spot lookup. A configured zero alone never requests a market quote. Share valuations require prices for every exposed token and return zero when an exposed token has no value. A ratio or Orca APR with an unusable denominator is undefined.
+
+As in the program, a TWAP chain ignores Scope entry 0 at any position, so a padded chain such as `[62, 0, 0, 0]` reads entry 62 alone. Spot chains keep entry 0.
+
+A single `OraclePrices` account is accepted only when the call needs one Scope feed. When it needs several, pass the accounts keyed by feed address; a single account is rejected rather than replaced by current prices.
+
 ## Quick Start
 
 ```bash

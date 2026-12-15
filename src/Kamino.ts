@@ -65,15 +65,16 @@ import {
   getEmptyShareData,
   Holdings,
   KaminoPosition,
-  KaminoPrices,
+  type KaminoPricesWithStatus,
+  type PriceObservation,
+  type StrategyPricesWithStatus,
+  type StrategyPriceOptions,
   KaminoStrategyWithShareMint,
-  MintToPriceMap,
   ShareData,
   ShareDataWithAddress,
   StrategyBalances,
   StrategyBalanceWithAddress,
   StrategyHolder,
-  StrategyPrices,
   StrategyProgramAddress,
   StrategyVaultTokens,
   StrategyWithPendingFees,
@@ -83,7 +84,19 @@ import {
   TreasuryFeeVault,
 } from './models';
 import { Scope } from '@kamino-finance/scope-sdk';
-import type { OraclePrices } from '@kamino-finance/scope-sdk/dist/@codegen/scope/accounts/oraclePrices';
+import {
+  StrategyPriceReader,
+  missingObservation,
+  withPriceFallback,
+  positivePrice,
+  observationPriority,
+  priceRatio,
+} from './utils/strategyPrice';
+import {
+  getOraclePricesDecoder,
+  ORACLE_PRICES_DISCRIMINATOR,
+  type OraclePrices,
+} from '@kamino-finance/scope-sdk/dist/@codegen/scope/accounts/oraclePrices';
 import {
   batchFetch,
   buildStrategyRebalanceParams,
@@ -131,7 +144,6 @@ import {
   StrategyTokenScopeFeeds,
   strategyCreationStatusToBase58,
   strategyTypeToBase58,
-  stripTwapZeros,
   SwapperIxBuilder,
   TokensBalances,
   VaultParameters,
@@ -350,6 +362,8 @@ import { toLegacyPublicKey } from './utils/compat';
 import { IncreaseLiquidityQuoteParam } from '@orca-so/whirlpools';
 import { getTokensPrices } from './services/kSwap';
 import { Logger } from './utils/Logger';
+
+type PriceFallbacks = Map<Address, Decimal> | { disabledOnly: Map<Address, Decimal> };
 
 const addressEncoder = getAddressEncoder();
 const base58Decoder = getBase58Decoder();
@@ -1430,21 +1444,17 @@ export class Kamino {
    */
   getStrategyShareData = async (
     strategy: Address | StrategyWithAddress,
-    scopePrices?: OraclePrices | Record<Address, OraclePrices>
+    scopePrices?: OraclePrices | Record<Address, OraclePrices>,
+    fallbackPrices?: Map<Address, Decimal>
   ): Promise<ShareData> => {
     const strategyState = await this.getStrategyStateIfNotFetched(strategy);
     const collateralInfos = scopePrices ? await this.getCollateralInfos() : undefined;
     const scopePricesMap = collateralInfos
-      ? await this.getScopePricesMap(
-          this.strategyTokenScopeFeedsToArray(
-            this.getAllScopePriceFeedsForStrategy(strategyState.strategy, collateralInfos)
-          ),
-          scopePrices
-        )
+      ? await this.getScopePricesMap(this.getStrategyPriceFeeds(strategyState.strategy, collateralInfos), scopePrices)
       : undefined;
     const sharesFactor = Decimal.pow(10, strategyState.strategy.sharesMintDecimals.toString());
     const sharesIssued = new Decimal(strategyState.strategy.sharesIssued.toString());
-    const balances = await this.getStrategyBalances(strategyState.strategy, scopePricesMap);
+    const balances = await this.getStrategyBalances(strategyState.strategy, scopePricesMap, fallbackPrices);
     if (sharesIssued.isZero()) {
       return { price: new Decimal(1), balance: balances };
     } else {
@@ -1475,16 +1485,22 @@ export class Kamino {
       throw Error(`Could not fetch global config with pubkey ${strategyState.globalConfig.toString()}`);
     }
 
-    let oraclePriceA = prefetchedState.oraclePriceA ?? prefetchedState.balances?.prices.aPrice ?? undefined;
-    let oraclePriceB = prefetchedState.oraclePriceB ?? prefetchedState.balances?.prices.bPrice ?? undefined;
-    if (!oraclePriceA || !oraclePriceB) {
+    // The program checks a deposit against Scope, so only a live raw reading counts, never a fallback price.
+    const oracle = (observation: PriceObservation | undefined, price?: Decimal | null) =>
+      observation ? (observation.status === 'live' ? observation.rawPrice : null) : (price ?? undefined);
+    const balancePrices = prefetchedState.balances?.prices;
+    let oraclePriceA =
+      prefetchedState.oraclePriceA ?? oracle(balancePrices?.observations?.aPrice, balancePrices?.aPrice);
+    let oraclePriceB =
+      prefetchedState.oraclePriceB ?? oracle(balancePrices?.observations?.bPrice, balancePrices?.bPrice);
+    if (oraclePriceA === undefined || oraclePriceB === undefined) {
       const collateralInfos =
         prefetchedState.collateralInfos ?? (await this.getCollateralInfo(globalConfig.tokenInfos));
-      const strategyPrices = await this.getStrategyPrices(strategyState, collateralInfos);
-      oraclePriceA = oraclePriceA ?? strategyPrices.aPrice ?? undefined;
-      oraclePriceB = oraclePriceB ?? strategyPrices.bPrice ?? undefined;
+      const { observations } = await this.getStrategyPrices(strategyState, collateralInfos, undefined, new Map());
+      if (oraclePriceA === undefined) oraclePriceA = oracle(observations.aPrice);
+      if (oraclePriceB === undefined) oraclePriceB = oracle(observations.bPrice);
     }
-    if (!oraclePriceA || !oraclePriceB) {
+    if (!positivePrice(oraclePriceA) || !positivePrice(oraclePriceB)) {
       throw Error(`Could not read the oracle prices of strategy ${strategyAddress.toString()}`);
     }
 
@@ -1592,55 +1608,43 @@ export class Kamino {
     return Array.from(new Set(feeds.filter((feed) => feed !== DEFAULT_PUBLIC_KEY)));
   };
 
-  private oraclePricesEntriesToMap = (oraclePrices: [Address, OraclePrices][]): Record<Address, OraclePrices> => {
-    return oraclePrices.reduce((map: Record<Address, OraclePrices>, [feed, prices]) => {
-      map[feed] = prices;
-      return map;
-    }, {});
-  };
+  // The feeds each map from getScopePricesMap was read for, found or not, so pricing from that map reuses the read.
+  private readonly scopeFeedsRead = new WeakMap<object, Set<Address>>();
 
   private getScopePricesMap = async (
     feeds: Address[],
     scopePrices?: OraclePrices | Record<Address, OraclePrices> | [Address, OraclePrices][]
   ): Promise<Record<Address, OraclePrices>> => {
-    const uniqueFeeds = this.getUniqueScopeFeeds(feeds);
-    if (uniqueFeeds.length === 0) {
-      return {};
+    const required = this.getUniqueScopeFeeds(feeds);
+    const bare = this.isOraclePricesAccount(scopePrices);
+    if (bare && required.length === 1) return { [required[0]]: scopePrices };
+    // A bare snapshot does not name its feed, so it cannot price several feeds.
+    if (bare && required.length > 1)
+      throw Error(`Prices from ${required.length} scope feeds are needed: pass them keyed by feed address`);
+    const known: Record<Address, OraclePrices> = Array.isArray(scopePrices)
+      ? Object.fromEntries(scopePrices)
+      : !bare && scopePrices
+        ? { ...scopePrices }
+        : {};
+    const read = scopePrices && this.scopeFeedsRead.get(scopePrices);
+    const missing = required.filter((feed) => !known[feed] && !read?.has(feed));
+    if (missing.length === 0) return known;
+    const accounts = await batchFetch(missing, (chunk) => fetchEncodedAccounts(this._rpc, chunk));
+    const decoder = getOraclePricesDecoder();
+    for (const account of accounts) {
+      if (
+        !account.exists ||
+        account.programAddress !== this._scope.config.programId ||
+        account.data.length < decoder.fixedSize ||
+        !ORACLE_PRICES_DISCRIMINATOR.every((byte, index) => byte === account.data[index])
+      )
+        continue;
+      known[account.address] = decoder.decode(account.data);
     }
-
-    if (!scopePrices) {
-      return this.oraclePricesEntriesToMap(await this.getAllOraclePrices(uniqueFeeds));
-    }
-
-    if (Array.isArray(scopePrices)) {
-      const scopePricesMap = this.oraclePricesEntriesToMap(scopePrices);
-      const missingFeeds = uniqueFeeds.filter((feed) => !scopePricesMap[feed]);
-      if (missingFeeds.length === 0) {
-        return scopePricesMap;
-      }
-      return {
-        ...scopePricesMap,
-        ...this.oraclePricesEntriesToMap(await this.getAllOraclePrices(missingFeeds)),
-      };
-    }
-
-    if (this.isOraclePricesAccount(scopePrices)) {
-      return uniqueFeeds.reduce((map: Record<Address, OraclePrices>, feed) => {
-        map[feed] = scopePrices;
-        return map;
-      }, {});
-    }
-
-    const missingFeeds = uniqueFeeds.filter((feed) => !scopePrices[feed]);
-    if (missingFeeds.length === 0) {
-      return scopePrices;
-    }
-
-    return {
-      ...scopePrices,
-      ...this.oraclePricesEntriesToMap(await this.getAllOraclePrices(missingFeeds)),
-    };
+    this.scopeFeedsRead.set(known, new Set([...(read ?? []), ...missing]));
+    return known;
   };
+
   /**
    * Used only for testing
    * @param strategyFilters strategy filters or a list of strategy public keys
@@ -1663,14 +1667,7 @@ export class Kamino {
     const allScopePrices = strategiesWithAddresses.flatMap((x) =>
       this.strategyTokenScopeFeedsToArray(this.getAllScopePriceFeedsForStrategy(x.strategy, collInfos))
     );
-    const scopePrices = await this._scope.getMultipleOraclePrices(allScopePrices);
-    const scopePricesMap: Record<Address, OraclePrices> = scopePrices.reduce(
-      (map: Record<Address, OraclePrices>, [address, price]) => {
-        map[address] = price;
-        return map;
-      },
-      {}
-    );
+    const scopePricesMap = await this.getScopePricesMap(allScopePrices);
 
     const raydiumStrategies = strategiesWithAddresses.filter(
       (x) => Number(x.strategy.strategyDex) === dexToNumber('RAYDIUM') && x.strategy.position !== DEFAULT_PUBLIC_KEY
@@ -1699,9 +1696,9 @@ export class Kamino {
       ]);
 
     const inactiveStrategies = strategiesWithAddresses.filter((x) => x.strategy.position === DEFAULT_PUBLIC_KEY);
-    const disabledPrices = disabledTokensPrices ? disabledTokensPrices : await this.getDisabledTokensPrices(collInfos);
+    const disabledPrices = disabledTokensPrices ?? { disabledOnly: await this.getDisabledTokensPrices(collInfos) };
     for (const { strategy, address } of inactiveStrategies) {
-      const strategyPrices = await this.getStrategyPrices(strategy, collInfos, scopePricesMap, disabledPrices);
+      const strategyPrices = await this.readStrategyPrices(strategy, collInfos, scopePricesMap, disabledPrices);
       result.push({
         address,
         strategy,
@@ -1710,7 +1707,7 @@ export class Kamino {
           poolPrice: ZERO,
           upperPrice: ZERO,
           lowerPrice: ZERO,
-          twapPrice: ZERO,
+          twapPrice: priceRatio(strategyPrices.aTwapPrice, strategyPrices.bTwapPrice),
           lowerResetPrice: ZERO,
           upperResetPrice: ZERO,
         }),
@@ -1794,17 +1791,8 @@ export class Kamino {
         : await this.getAllStrategiesWithFilters(strategyFilters);
     const fetchBalances: Promise<StrategyBalanceWithAddress>[] = [];
     const collInfos = collateralInfos ? collateralInfos : await this.getCollateralInfos();
-    const allScopePrices = strategiesWithAddresses.flatMap((x) =>
-      this.strategyTokenScopeFeedsToArray(this.getAllScopePriceFeedsForStrategy(x.strategy, collInfos))
-    );
-    const scopePrices = await this._scope.getMultipleOraclePrices(allScopePrices);
-    const scopePricesMap: Record<Address, OraclePrices> = scopePrices.reduce(
-      (map: Record<Address, OraclePrices>, [address, price]) => {
-        map[address] = price;
-        return map;
-      },
-      {}
-    );
+    const allScopePrices = strategiesWithAddresses.flatMap((x) => this.getStrategyPriceFeeds(x.strategy, collInfos));
+    const scopePricesMap = await this.getScopePricesMap(allScopePrices);
 
     const activeStrategies = strategiesWithAddresses.filter((x) => x.strategy.position !== DEFAULT_PUBLIC_KEY);
 
@@ -1860,9 +1848,9 @@ export class Kamino {
     }
 
     const inactiveStrategies = strategiesWithAddresses.filter((x) => x.strategy.position === DEFAULT_PUBLIC_KEY);
-    const disabledPrices = disabledTokensPrices ? disabledTokensPrices : await this.getDisabledTokensPrices(collInfos);
+    const disabledPrices = disabledTokensPrices ?? { disabledOnly: await this.getDisabledTokensPrices(collInfos) };
     for (const { strategy, address } of inactiveStrategies) {
-      const strategyPrices = await this.getStrategyPrices(strategy, collInfos, scopePricesMap, disabledPrices);
+      const strategyPrices = await this.readStrategyPrices(strategy, collInfos, scopePricesMap, disabledPrices);
       result.push({
         address,
         strategy,
@@ -1871,7 +1859,7 @@ export class Kamino {
           poolPrice: ZERO,
           upperPrice: ZERO,
           lowerPrice: ZERO,
-          twapPrice: ZERO,
+          twapPrice: priceRatio(strategyPrices.aTwapPrice, strategyPrices.bTwapPrice),
           lowerResetPrice: ZERO,
           upperResetPrice: ZERO,
         }),
@@ -1947,11 +1935,11 @@ export class Kamino {
       position: PositionT,
       collateralInfos: CollateralInfo[],
       prices?: Record<Address, OraclePrices>,
-      disabledTokensPrices?: Map<Address, Decimal>
+      disabledTokensPrices?: PriceFallbacks
     ) => Promise<StrategyBalances>,
     collateralInfos: CollateralInfo[],
     prices?: Record<Address, OraclePrices>,
-    disabledTokensPrices?: Map<Address, Decimal>
+    disabledTokensPrices?: PriceFallbacks
   ): Promise<StrategyBalanceWithAddress>[] => {
     const fetchBalances: Promise<StrategyBalanceWithAddress>[] = [];
 
@@ -1989,9 +1977,9 @@ export class Kamino {
     position: PersonalPositionState,
     collateralInfos: CollateralInfo[],
     pricesMap?: Record<Address, OraclePrices>,
-    disabledTokensPrices?: Map<Address, Decimal>
+    disabledTokensPrices?: PriceFallbacks
   ): Promise<StrategyBalances> => {
-    const strategyPrices = await this.getStrategyPrices(strategy, collateralInfos, pricesMap, disabledTokensPrices);
+    const strategyPrices = await this.readStrategyPrices(strategy, collateralInfos, pricesMap, disabledTokensPrices);
     const rebalanceKind = numberToRebalanceType(strategy.rebalanceType);
     const tokenHoldings = this.getRaydiumTokensBalances(strategy, pool, position);
 
@@ -2010,10 +1998,7 @@ export class Kamino {
     const decimalsB = Number(strategy.tokenBMintDecimals);
 
     const poolPrice = RaydiumSqrtPriceMath.sqrtPriceX64ToPrice(toBN(pool.sqrtPriceX64), decimalsA, decimalsB);
-    const twapPrice =
-      strategyPrices.aTwapPrice !== null && strategyPrices.bTwapPrice !== null
-        ? strategyPrices.aTwapPrice.div(strategyPrices.bTwapPrice)
-        : null;
+    const twapPrice = priceRatio(strategyPrices.aTwapPrice, strategyPrices.bTwapPrice);
     const upperPrice = RaydiumSqrtPriceMath.sqrtPriceX64ToPrice(
       RaydiumSqrtPriceMath.getSqrtPriceX64FromTick(position.tickUpperIndex),
       decimalsA,
@@ -2062,9 +2047,9 @@ export class Kamino {
     position: PositionV2 | undefined, // the undefined is for scenarios where the position is not initialised yet
     collateralInfos: CollateralInfo[],
     pricesMap?: Record<Address, OraclePrices>,
-    disabledTokensPrices?: Map<Address, Decimal>
+    disabledTokensPrices?: PriceFallbacks
   ): Promise<StrategyBalances> => {
-    const strategyPricesPromise = this.getStrategyPrices(strategy, collateralInfos, pricesMap, disabledTokensPrices);
+    const strategyPricesPromise = this.readStrategyPrices(strategy, collateralInfos, pricesMap, disabledTokensPrices);
     const rebalanceKind = numberToRebalanceType(strategy.rebalanceType);
     const tokenHoldingsPromise = this.getMeteoraTokensBalances(strategy, pool, position);
     const [strategyPrices, tokenHoldings] = await Promise.all([strategyPricesPromise, tokenHoldingsPromise]);
@@ -2083,10 +2068,7 @@ export class Kamino {
     const decimalsA = Number(strategy.tokenAMintDecimals);
     const decimalsB = Number(strategy.tokenBMintDecimals);
 
-    const twapPrice =
-      strategyPrices.aTwapPrice !== null && strategyPrices.bTwapPrice !== null
-        ? strategyPrices.aTwapPrice.div(strategyPrices.bTwapPrice)
-        : null;
+    const twapPrice = priceRatio(strategyPrices.aTwapPrice, strategyPrices.bTwapPrice);
     const poolPrice = getPriceOfBinByBinIdWithDecimals(pool.activeId, pool.binStep, decimalsA, decimalsB);
     let lowerPrice = ZERO;
     let upperPrice = ZERO;
@@ -2204,10 +2186,10 @@ export class Kamino {
     position: OrcaPosition,
     collateralInfos: CollateralInfo[],
     pricesMap?: Record<Address, OraclePrices>,
-    disabledTokensPrices?: Map<Address, Decimal>,
+    disabledTokensPrices?: PriceFallbacks,
     mode: 'DEPOSIT' | 'WITHDRAW' = 'WITHDRAW'
   ): Promise<StrategyBalances> => {
-    const strategyPrices = await this.getStrategyPrices(strategy, collateralInfos, pricesMap, disabledTokensPrices);
+    const strategyPrices = await this.readStrategyPrices(strategy, collateralInfos, pricesMap, disabledTokensPrices);
     const rebalanceKind = numberToRebalanceType(strategy.rebalanceType);
 
     const tokenHoldings = this.getOrcaTokensBalances(strategy, pool, position, mode);
@@ -2226,10 +2208,7 @@ export class Kamino {
     const decimalsB = Number(strategy.tokenBMintDecimals);
 
     const poolPrice = new Decimal(orcaSqrtPriceToPrice(BigInt(pool.sqrtPrice.toString()), decimalsA, decimalsB));
-    const twapPrice =
-      strategyPrices.aTwapPrice !== null && strategyPrices.bTwapPrice !== null
-        ? strategyPrices.aTwapPrice.div(strategyPrices.bTwapPrice)
-        : null;
+    const twapPrice = priceRatio(strategyPrices.aTwapPrice, strategyPrices.bTwapPrice);
     const upperPrice = new Decimal(orcaTickIndexToPrice(position.tickUpperIndex, decimalsA, decimalsB));
     const lowerPrice = new Decimal(orcaTickIndexToPrice(position.tickLowerIndex, decimalsA, decimalsB));
     let lowerResetPrice: Decimal | null = null;
@@ -2352,12 +2331,12 @@ export class Kamino {
   private getStrategyBalances = async (
     strategy: WhirlpoolStrategy,
     scopePricesMap?: Record<Address, OraclePrices>,
-    disabledTokensPrices?: Map<Address, Decimal>
+    disabledTokensPrices?: PriceFallbacks
   ): Promise<StrategyBalances> => {
     const collateralInfos = await this.getCollateralInfos();
     let disabledPrices = disabledTokensPrices;
     if (!disabledPrices) {
-      disabledPrices = await this.getDisabledTokensPrices(collateralInfos);
+      disabledPrices = { disabledOnly: await this.getDisabledTokensPrices(collateralInfos) };
     }
 
     if (Number(strategy.strategyDex) === dexToNumber('ORCA')) {
@@ -2449,7 +2428,7 @@ export class Kamino {
     strategy: WhirlpoolStrategy,
     collateralInfos: CollateralInfo[],
     scopePricesMap?: Record<Address, OraclePrices>,
-    disabledTokensPrices?: Map<Address, Decimal>
+    disabledTokensPrices?: PriceFallbacks
   ): Promise<StrategyBalances> => {
     const res = await this.getConnection().getMultipleAccounts([strategy.pool, strategy.position]).send();
     const [whirlpoolAcc, positionAcc] = res.value;
@@ -2477,7 +2456,7 @@ export class Kamino {
     strategy: WhirlpoolStrategy,
     collateralInfos: CollateralInfo[],
     scopePricesMap?: Record<Address, OraclePrices>,
-    disabledTokensPrices?: Map<Address, Decimal>
+    disabledTokensPrices?: PriceFallbacks
   ): Promise<StrategyBalances> => {
     const res = await fetchEncodedAccounts(this.getConnection(), [strategy.pool, strategy.position]);
     const [poolStateAcc, positionAcc] = res;
@@ -2504,7 +2483,7 @@ export class Kamino {
     strategy: WhirlpoolStrategy,
     collateralInfos: CollateralInfo[],
     scopePricesMap?: Record<Address, OraclePrices>,
-    disabledTokensPrices?: Map<Address, Decimal>
+    disabledTokensPrices?: PriceFallbacks
   ): Promise<StrategyBalances> => {
     const res = await this.getConnection().getMultipleAccounts([strategy.pool, strategy.position]).send();
     const [poolStateAcc, positionAcc] = res.value;
@@ -2554,10 +2533,13 @@ export class Kamino {
     const aInvestedScaled = aInvested.div(Decimal.pow(10, decimalsA));
     const bInvestedScaled = bInvested.div(Decimal.pow(10, decimalsB));
 
-    const availableUsd =
-      aPrice && bPrice ? aAvailableScaled.mul(aPrice).add(bAvailableScaled.mul(bPrice)) : new Decimal(0);
-    const investedUsd =
-      aPrice && bPrice ? aInvestedScaled.mul(aPrice).add(bInvestedScaled.mul(bPrice)) : new Decimal(0);
+    const complete =
+      (positivePrice(aPrice) || (aAvailableScaled.isZero() && aInvestedScaled.isZero())) &&
+      (positivePrice(bPrice) || (bAvailableScaled.isZero() && bInvestedScaled.isZero()));
+    const valueA = positivePrice(aPrice) ? aPrice : ZERO;
+    const valueB = positivePrice(bPrice) ? bPrice : ZERO;
+    const availableUsd = complete ? aAvailableScaled.mul(valueA).add(bAvailableScaled.mul(valueB)) : ZERO;
+    const investedUsd = complete ? aInvestedScaled.mul(valueA).add(bInvestedScaled.mul(valueB)) : ZERO;
 
     return {
       available: {
@@ -2574,6 +2556,8 @@ export class Kamino {
     };
   };
 
+  private priceReader?: StrategyPriceReader;
+
   getAllOraclePrices = (prices: Address[]): Promise<[Address, OraclePrices][]> => this._scope.getOraclePrices(prices);
 
   /**
@@ -2584,165 +2568,130 @@ export class Kamino {
   getAllPrices = async (
     oraclePrices?: OraclePrices | Record<Address, OraclePrices> | [Address, OraclePrices][],
     collateralInfos?: CollateralInfo[],
-    disabledTokensPrices?: Map<Address, Decimal>
-  ): Promise<KaminoPrices> => {
-    // todo: make MintToPriceMap have Pubkey as key
-    const spotPrices: MintToPriceMap = {};
-    const twaps: MintToPriceMap = {};
-
-    const disabledTokens: Address[] = [];
-    const hubbleCollateralInfos = collateralInfos ? collateralInfos : await this.getCollateralInfos();
-    const allOraclePrices = await this.getScopePricesMap(
-      hubbleCollateralInfos.map((collateralInfo) => collateralInfo.scopeFeed),
+    disabledTokensPrices?: Map<Address, Decimal>,
+    options?: StrategyPriceOptions
+  ): Promise<KaminoPricesWithStatus> => {
+    const infos = collateralInfos ?? (await this.getCollateralInfos());
+    const feeds = await this.getScopePricesMap(
+      infos.map((info) => info.scopeFeed),
       oraclePrices
     );
-    for (const collateralInfo of hubbleCollateralInfos) {
-      if (
-        collateralInfo.scopePriceChain &&
-        Scope.isScopeChainValid(collateralInfo.scopePriceChain) &&
-        collateralInfo.disabled === 0
-      ) {
-        const collInfoMintString = collateralInfo.mint.toString();
-        const collateralOraclePrices = allOraclePrices[collateralInfo.scopeFeed];
-        if (!collateralOraclePrices) {
-          this.logger.warn(
-            `Could not find scope prices for feed ${collateralInfo.scopeFeed.toString()} and mint ${collateralInfo.mint.toString()}`
-          );
-          disabledTokens.push(collateralInfo.mint);
-          continue;
-        }
-        const spotPrice = await this._scope.getPriceFromChain(collateralInfo.scopePriceChain, collateralOraclePrices);
-        spotPrices[collInfoMintString] = {
-          price: spotPrice.price,
-          name: getTokenNameFromCollateralInfo(collateralInfo),
-        };
-
-        const filteredTwapChain = collateralInfo?.scopeTwapPriceChain?.filter((x) => x > 0);
-        if (filteredTwapChain && Scope.isScopeChainValid(filteredTwapChain)) {
-          const twap = await this._scope.getPriceFromChain(filteredTwapChain, collateralOraclePrices);
-          twaps[collInfoMintString] = {
-            price: twap.price,
-            name: getTokenNameFromCollateralInfo(collateralInfo),
+    const hasSpotFeed = (info: CollateralInfo) =>
+      info.disabled === 0 &&
+      !!feeds[info.scopeFeed] &&
+      (Scope.isScopeChainValid(info.scopePriceChain) ||
+        (info.scopePriceChain.length === 1 && info.scopePriceChain[0] === 0));
+    const active = new Set(infos.filter(hasSpotFeed).map((info) => info.mint));
+    const disabled = new Set(
+      infos.filter((info) => info.mint !== DEFAULT_PUBLIC_KEY && !active.has(info.mint)).map((info) => info.mint)
+    );
+    let fallback = disabledTokensPrices;
+    if (!fallback && disabled.size) {
+      try {
+        fallback = await getTokensPrices(this._kSwapBaseAPI, [...disabled], this.logger);
+      } catch (error) {
+        this.logger.error('Could not read disabled-token prices', error);
+      }
+    }
+    const now = options?.nowSeconds ?? BigInt(Math.floor(Date.now() / 1000));
+    const reader = (this.priceReader ??= new StrategyPriceReader(this._scope));
+    const result: KaminoPricesWithStatus = { spot: {}, twap: {}, observations: { spot: new Map(), twap: new Map() } };
+    for (const info of infos) {
+      if (info.mint === DEFAULT_PUBLIC_KEY) continue;
+      for (const kind of ['spot', 'twap'] as const) {
+        const raw = info.disabled === 0 ? await reader.read(info, feeds, kind, now, options) : missingObservation();
+        const price =
+          kind === 'spot'
+            ? (disabledTokensPrices ?? (disabled.has(info.mint) ? fallback : undefined))?.get(info.mint)
+            : options?.twapPrices?.get(info.mint);
+        const reading = withPriceFallback(raw, price);
+        const old = result.observations[kind].get(info.mint);
+        if (old && observationPriority(old) > observationPriority(reading)) continue;
+        result.observations[kind].set(info.mint, reading);
+        if (reading.price !== null)
+          result[kind][info.mint] = {
+            price: reading.price,
+            name: getTokenNameFromCollateralInfo(info),
+            rawPrice: reading.rawPrice,
+            status: reading.status,
+            source: reading.source,
           };
-        }
-      } else {
-        if (collateralInfo.mint === DEFAULT_PUBLIC_KEY) {
-          continue;
-        }
-        disabledTokens.push(collateralInfo.mint);
       }
     }
-
-    try {
-      const tokensPrices = disabledTokensPrices
-        ? disabledTokensPrices
-        : disabledTokens.length > 0
-          ? await getTokensPrices(this._kSwapBaseAPI, disabledTokens, this.logger)
-          : new Map<Address, Decimal>();
-      for (const [token, price] of tokensPrices) {
-        const collInfo = hubbleCollateralInfos.find((x) => x.mint === token);
-        if (!collInfo) {
-          this.logger.warn(`Could not find collateral info for token ${token.toString()}`);
-          continue;
-        }
-        // if there already is a spot price for this token, skip it
-        if (spotPrices[token.toString()]) {
-          continue;
-        }
-        spotPrices[token.toString()] = {
-          price: new Decimal(price),
-          name: getTokenNameFromCollateralInfo(collInfo),
-        };
-      }
-    } catch (e) {
-      this.logger.error('Failed to get prices for disabled tokens from Jup:', e);
-    }
-
-    return { spot: spotPrices, twap: twaps };
+    return result;
   };
 
-  /**
-   * Get the prices of all tokens in the specified strategy, or null if the reward token does not exist
-   * @param strategy
-   * @param collateralInfos
-   * @param scopePrices
-   */
+  /** A caller-supplied spot fallback applies to token and reward prices. TWAP fallbacks are supplied separately. */
   getStrategyPrices = async (
     strategy: WhirlpoolStrategy,
     collateralInfos: CollateralInfo[],
     scopePrices?: OraclePrices | Record<Address, OraclePrices>,
-    disabledTokensPrices?: Map<Address, Decimal>
-  ): Promise<StrategyPrices> => {
-    const tokenA = collateralInfos[Number(strategy.tokenACollateralId)];
-    const tokenB = collateralInfos[Number(strategy.tokenBCollateralId)];
-    const rewardToken0 = collateralInfos[Number(strategy.reward0CollateralId)];
-    const rewardToken1 = collateralInfos[Number(strategy.reward1CollateralId)];
-    const rewardToken2 = collateralInfos[Number(strategy.reward2CollateralId)];
+    disabledTokensPrices?: Map<Address, Decimal>,
+    options?: StrategyPriceOptions
+  ): Promise<StrategyPricesWithStatus> =>
+    this.readStrategyPrices(strategy, collateralInfos, scopePrices, disabledTokensPrices, options);
 
-    const pricesMap = await this.getScopePricesMap(
-      this.strategyTokenScopeFeedsToArray(this.getAllScopePriceFeedsForStrategy(strategy, collateralInfos)),
-      scopePrices
-    );
+  /** The collateral infos `readStrategyPrices` reads: tokens A and B, then each reward with decimals. */
+  private getStrategyPriceInfos = (
+    strategy: WhirlpoolStrategy,
+    collateralInfos: CollateralInfo[]
+  ): (CollateralInfo | undefined)[] => {
+    const reward = (id: bigint, decimals: bigint) => (decimals === 0n ? undefined : collateralInfos[Number(id)]);
+    return [
+      collateralInfos[Number(strategy.tokenACollateralId)],
+      collateralInfos[Number(strategy.tokenBCollateralId)],
+      reward(strategy.reward0CollateralId, strategy.reward0Decimals),
+      reward(strategy.reward1CollateralId, strategy.reward1Decimals),
+      reward(strategy.reward2CollateralId, strategy.reward2Decimals),
+    ];
+  };
 
-    let jupPrices: Map<Address, Decimal>;
-    if (disabledTokensPrices) {
-      jupPrices = disabledTokensPrices;
-    } else {
-      jupPrices = await this.getDisabledTokensPrices(collateralInfos);
-    }
-    const fallbackTokenAPrice = jupPrices.get(tokenA.mint) ?? new Decimal(0);
-    const fallbackTokenBPrice = jupPrices.get(tokenB.mint) ?? new Decimal(0);
-    const fallbackReward0Price = jupPrices.get(rewardToken0.mint) ?? new Decimal(0);
-    const fallbackReward1Price = jupPrices.get(rewardToken1.mint) ?? new Decimal(0);
-    const fallbackReward2Price = jupPrices.get(rewardToken2.mint) ?? new Decimal(0);
+  private getStrategyPriceFeeds = (strategy: WhirlpoolStrategy, collateralInfos: CollateralInfo[]): Address[] =>
+    this.getStrategyPriceInfos(strategy, collateralInfos).flatMap((info) => (info ? [info.scopeFeed] : []));
 
-    const tokenAScopeFeed = collateralInfos[Number(strategy.tokenACollateralId)].scopeFeed;
-    const aPrice = Scope.isScopeChainValid(tokenA.scopePriceChain)
-      ? (await this._scope.getPriceFromChain(tokenA.scopePriceChain, pricesMap[tokenAScopeFeed])).price
-      : fallbackTokenAPrice;
-    const tokenBScopeFeed = collateralInfos[Number(strategy.tokenBCollateralId)].scopeFeed;
-    const bPrice = Scope.isScopeChainValid(tokenB.scopePriceChain)
-      ? (await this._scope.getPriceFromChain(tokenB.scopePriceChain, pricesMap[tokenBScopeFeed])).price
-      : fallbackTokenBPrice;
-    const tokenATwap = stripTwapZeros(tokenA.scopeTwapPriceChain);
-    const tokenBTwap = stripTwapZeros(tokenB.scopeTwapPriceChain);
-    const aTwapPrice = Scope.isScopeChainValid(tokenATwap)
-      ? await this._scope.getPriceFromChain(tokenATwap, pricesMap[tokenAScopeFeed])
-      : null;
-    const bTwapPrice = Scope.isScopeChainValid(tokenBTwap)
-      ? await this._scope.getPriceFromChain(tokenBTwap, pricesMap[tokenBScopeFeed])
-      : null;
-
-    let reward0Price = null;
-    const reward0ScopeFeed = collateralInfos[Number(strategy.reward0CollateralId)].scopeFeed;
-    if (Number(strategy.reward0Decimals) !== 0) {
-      reward0Price = Scope.isScopeChainValid(rewardToken0.scopePriceChain)
-        ? (await this._scope.getPriceFromChain(rewardToken0.scopePriceChain, pricesMap[reward0ScopeFeed])).price
-        : fallbackReward0Price;
-    }
-    let reward1Price = null;
-    const reward1ScopeFeed = collateralInfos[Number(strategy.reward1CollateralId)].scopeFeed;
-    if (Number(strategy.reward1Decimals) !== 0) {
-      reward1Price = Scope.isScopeChainValid(rewardToken1.scopePriceChain)
-        ? (await this._scope.getPriceFromChain(rewardToken1.scopePriceChain, pricesMap[reward1ScopeFeed])).price
-        : fallbackReward1Price;
-    }
-    let reward2Price = null;
-    const reward2ScopeFeed = collateralInfos[Number(strategy.reward2CollateralId)].scopeFeed;
-    if (Number(strategy.reward2Decimals) !== 0) {
-      reward2Price = Scope.isScopeChainValid(rewardToken2.scopePriceChain)
-        ? (await this._scope.getPriceFromChain(rewardToken2.scopePriceChain, pricesMap[reward2ScopeFeed])).price
-        : fallbackReward2Price;
-    }
-
+  private readStrategyPrices = async (
+    strategy: WhirlpoolStrategy,
+    collateralInfos: CollateralInfo[],
+    scopePrices?: OraclePrices | Record<Address, OraclePrices>,
+    fallbacks?: PriceFallbacks,
+    options?: StrategyPriceOptions
+  ): Promise<StrategyPricesWithStatus> => {
+    const [infoA, infoB, reward0, reward1, reward2] = this.getStrategyPriceInfos(strategy, collateralInfos);
+    const feeds = await this.getScopePricesMap(this.getStrategyPriceFeeds(strategy, collateralInfos), scopePrices);
+    const fallback = fallbacks ?? { disabledOnly: await this.getDisabledTokensPrices(collateralInfos) };
+    const now = options?.nowSeconds ?? BigInt(Math.floor(Date.now() / 1000));
+    const reader = (this.priceReader ??= new StrategyPriceReader(this._scope));
+    const read = async (info: CollateralInfo | undefined, kind: 'spot' | 'twap') => {
+      if (!info) return missingObservation();
+      const raw = await reader.read(info, feeds, kind, now, options);
+      const quotes =
+        kind === 'twap'
+          ? options?.twapPrices
+          : fallback instanceof Map
+            ? fallback
+            : info.disabled
+              ? fallback.disabledOnly
+              : undefined;
+      return withPriceFallback(raw, quotes?.get(info.mint));
+    };
+    const [aPrice, bPrice, aTwapPrice, bTwapPrice, reward0Price, reward1Price, reward2Price] = await Promise.all([
+      read(infoA, 'spot'),
+      read(infoB, 'spot'),
+      read(infoA, 'twap'),
+      read(infoB, 'twap'),
+      read(reward0, 'spot'),
+      read(reward1, 'spot'),
+      read(reward2, 'spot'),
+    ]);
     return {
-      aPrice: aPrice ?? null,
-      bPrice: bPrice ?? null,
-      aTwapPrice: aTwapPrice?.price ?? null,
-      bTwapPrice: bTwapPrice?.price ?? null,
-      reward0Price: reward0Price ?? null,
-      reward1Price: reward1Price ?? null,
-      reward2Price: reward2Price ?? null,
+      aPrice: aPrice.price,
+      bPrice: bPrice.price,
+      aTwapPrice: aTwapPrice.price,
+      bTwapPrice: bTwapPrice.price,
+      reward0Price: reward0Price.price,
+      reward1Price: reward1Price.price,
+      reward2Price: reward2Price.price,
+      observations: { aPrice, bPrice, aTwapPrice, bTwapPrice, reward0Price, reward1Price, reward2Price },
     };
   };
 
@@ -7195,7 +7144,7 @@ export class Kamino {
     strategy: Address | StrategyWithAddress,
     orcaPools?: WhirlpoolAPIResponse[],
     raydiumPools?: Pool[]
-  ): Promise<WhirlpoolAprApy> => {
+  ): Promise<WhirlpoolAprApy | undefined> => {
     const { strategy: strategyState } = await this.getStrategyStateIfNotFetched(strategy);
     const dex = Number(strategyState.strategyDex);
     const isOrca = dexToNumber('ORCA') === dex;
