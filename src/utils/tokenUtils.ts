@@ -22,7 +22,7 @@ import {
   Token,
 } from '@solana-program/token-2022';
 import { SYSTEM_PROGRAM_ADDRESS } from '@solana-program/system';
-import { getSetComputeUnitLimitInstruction } from '@solana-program/compute-budget';
+import { getSetComputeUnitLimitInstruction, MAX_COMPUTE_UNIT_LIMIT } from '@solana-program/compute-budget';
 import { tickIndexToPrice } from '@orca-so/whirlpools-core';
 
 export const SOL_MINT = address('So11111111111111111111111111111111111111111');
@@ -80,7 +80,21 @@ export function createAssociatedTokenAccountInstruction(
   );
 }
 
-export function createComputeUnitLimitIx(units: number = 400000): Instruction {
+type ComputeSimulation = { readonly err: unknown; readonly unitsConsumed?: bigint };
+
+/** Accept a fixed limit or a Kit simulation value with a 10% safety margin. */
+export function createComputeUnitLimitIx(budget: number | ComputeSimulation = 400_000): Instruction {
+  if (typeof budget === 'number') {
+    return getSetComputeUnitLimitInstruction({ units: budget });
+  }
+  if (budget.err !== null) {
+    throw new Error('Cannot estimate compute units from a failed simulation');
+  }
+  const consumed = budget.unitsConsumed;
+  if (typeof consumed !== 'bigint' || consumed <= 0n || consumed > MAX_COMPUTE_UNIT_LIMIT) {
+    throw new Error('Expected positive unitsConsumed within the transaction compute limit');
+  }
+  const units = Math.min(MAX_COMPUTE_UNIT_LIMIT, Math.ceil((Number(consumed) * 11) / 10));
   return getSetComputeUnitLimitInstruction({ units });
 }
 

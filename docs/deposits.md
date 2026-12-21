@@ -51,6 +51,16 @@ tx.push(depositIx);
 //   - Compute budget: 1,400,000 units
 ```
 
+### Sizing the compute limit
+
+To size the limit for this deposit, simulate the complete transaction with the provisional 1,400,000-unit limit above. Pass the Kit simulation result's `value` to replace the first instruction before rebuilding and signing the transaction.
+
+```typescript
+tx[0] = createComputeUnitLimitIx(simulation.value);
+```
+
+The helper adds 10% to the units consumed, rounds up and caps the result at 1,400,000 units. It throws if simulation failed or returned no usable estimate. Passing a number still sets an exact limit.
+
 ## Single-Sided Deposit
 
 Deposit only Token A or only Token B. The SDK handles the swap to balance the deposit using Jupiter.
