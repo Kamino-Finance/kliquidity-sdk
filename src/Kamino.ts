@@ -330,7 +330,6 @@ import {
 import LbPairWithAddress from './models/LbPairWithAddress';
 import { getInitializeBinArrayInstruction } from './@codegen/meteora/instructions';
 import {
-  getPdaProtocolPositionAddress,
   i32ToBytes,
   RaydiumLiquidityMath,
   RaydiumSqrtPriceMath,
@@ -358,7 +357,6 @@ import {
 } from '@solana-program/address-lookup-table';
 import { fetchMultipleLookupTableAccounts } from './utils/lookupTable';
 import type { AccountInfoBase, AccountInfoWithJsonData, AccountInfoWithPubkey } from '@solana/kit';
-import { toLegacyPublicKey } from './utils/compat';
 import { IncreaseLiquidityQuoteParam } from '@orca-so/whirlpools';
 import { getTokensPrices } from './services/kSwap';
 import { Logger } from './utils/Logger';
@@ -4933,27 +4931,36 @@ export class Kamino {
     tickLowerIndex: number,
     tickUpperIndex: number
   ): Promise<MetadataProgramAddressesRaydium> => {
-    const { publicKey: protocolPosition, nonce: protocolPositionBump } = getPdaProtocolPositionAddress(
-      toLegacyPublicKey(this._raydiumService.getRaydiumProgramId()),
-      toLegacyPublicKey(pool),
-      tickLowerIndex,
-      tickUpperIndex
-    );
-
-    const [position, positionBump] = await getProgramDerivedAddress({
-      seeds: [encodeUtf8('position'), addressEncoder.encode(positionMint)],
-      programAddress: this._raydiumService.getRaydiumProgramId(),
-    });
-
-    const [positionMetadata, positionMetadataBump] = await getProgramDerivedAddress({
-      seeds: [encodeUtf8('metadata'), addressEncoder.encode(METADATA_PROGRAM_ID), addressEncoder.encode(positionMint)],
-      programAddress: METADATA_PROGRAM_ID,
-    });
+    const programAddress = this._raydiumService.getRaydiumProgramId();
+    const mintSeed = addressEncoder.encode(positionMint);
+    const [
+      [protocolPosition, protocolPositionBump],
+      [position, positionBump],
+      [positionMetadata, positionMetadataBump],
+    ] = await Promise.all([
+      getProgramDerivedAddress({
+        seeds: [
+          encodeUtf8('position'),
+          addressEncoder.encode(pool),
+          i32ToBytes(tickLowerIndex),
+          i32ToBytes(tickUpperIndex),
+        ],
+        programAddress,
+      }),
+      getProgramDerivedAddress({
+        seeds: [encodeUtf8('position'), mintSeed],
+        programAddress,
+      }),
+      getProgramDerivedAddress({
+        seeds: [encodeUtf8('metadata'), addressEncoder.encode(METADATA_PROGRAM_ID), mintSeed],
+        programAddress: METADATA_PROGRAM_ID,
+      }),
+    ]);
 
     return {
       position,
       positionBump,
-      protocolPosition: fromLegacyPublicKey(protocolPosition),
+      protocolPosition,
       protocolPositionBump,
       positionMetadata,
       positionMetadataBump,
