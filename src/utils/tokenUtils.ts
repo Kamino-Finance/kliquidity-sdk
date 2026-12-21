@@ -17,6 +17,7 @@ import {
   ASSOCIATED_TOKEN_PROGRAM_ADDRESS,
   fetchMaybeMint,
   fetchMaybeToken,
+  type AssociatedTokenSeeds,
   findAssociatedTokenPda,
   getCreateAssociatedTokenInstruction,
   Token,
@@ -37,9 +38,17 @@ export async function getAssociatedTokenAddressAndAccount(
   owner: Address,
   programId: Address = TOKEN_PROGRAM_ADDRESS
 ): Promise<[Address, Account<Token> | null]> {
-  const ata = await getAssociatedTokenAddress(mint, owner, programId);
+  const ata = await deriveAta({ mint, owner, tokenProgram: programId });
   const account = await fetchMaybeToken(connection, ata);
   return [ata, account.exists ? account : null];
+}
+
+export async function deriveAta(
+  seeds: AssociatedTokenSeeds,
+  associatedTokenProgramId: Address = ASSOCIATED_TOKEN_PROGRAM_ADDRESS
+): Promise<Address> {
+  const [ata] = await findAssociatedTokenPda(seeds, { programAddress: associatedTokenProgramId });
+  return ata;
 }
 
 export async function getAssociatedTokenAddress(
@@ -48,15 +57,7 @@ export async function getAssociatedTokenAddress(
   programId: Address = TOKEN_PROGRAM_ADDRESS,
   associatedTokenProgramId: Address = ASSOCIATED_TOKEN_PROGRAM_ADDRESS
 ): Promise<Address> {
-  const [ata] = await findAssociatedTokenPda(
-    {
-      mint,
-      owner,
-      tokenProgram: programId,
-    },
-    { programAddress: associatedTokenProgramId }
-  );
-  return ata;
+  return deriveAta({ mint, owner, tokenProgram: programId }, associatedTokenProgramId);
 }
 
 export function createAssociatedTokenAccountInstruction(

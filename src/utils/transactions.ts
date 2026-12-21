@@ -7,7 +7,7 @@ import {
   TransactionSigner,
 } from '@solana/kit';
 import Decimal from 'decimal.js';
-import { DECIMALS_SOL, createAssociatedTokenAccountInstruction, getAssociatedTokenAddress } from './tokenUtils';
+import { DECIMALS_SOL, createAssociatedTokenAccountInstruction, deriveAta } from './tokenUtils';
 import { collToLamportsDecimal } from './utils';
 import { CreateAta } from './types';
 import { DEFAULT_PUBLIC_KEY, WRAPPED_SOL_MINT } from '../constants/pubkeys';
@@ -47,7 +47,7 @@ export const createAtaIfMissingIx = async (
   owner: TransactionSigner,
   programId: Address
 ): Promise<Instruction | undefined> => {
-  const ata = await getAssociatedTokenAddress(mint, owner.address, programId);
+  const ata = await deriveAta({ mint, owner: owner.address, tokenProgram: programId });
   const doesAtaExist = Boolean(await checkIfAccountExists(connection, ata));
   const createIxn = !doesAtaExist
     ? createAssociatedTokenAccountInstruction(owner, ata, owner.address, mint, programId)
@@ -84,7 +84,11 @@ export const createWsolAtaIfMissing = async (
   const createIxns: Instruction[] = [];
   const closeIxns: Instruction[] = [];
 
-  const wsolAta: Address = await getAssociatedTokenAddress(WRAPPED_SOL_MINT, owner.address);
+  const wsolAta: Address = await deriveAta({
+    mint: WRAPPED_SOL_MINT,
+    owner: owner.address,
+    tokenProgram: TOKEN_PROGRAM_ADDRESS,
+  });
 
   const solDeposit = amount.toNumber();
   const wsolAtaTokenAccount = await fetchMaybeToken(rpc, wsolAta);

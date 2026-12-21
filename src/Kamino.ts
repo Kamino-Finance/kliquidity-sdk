@@ -110,7 +110,7 @@ import {
   dexToNumber,
   GenericPoolInfo,
   GenericPositionRangeInfo,
-  getAssociatedTokenAddress,
+  deriveAta,
   getAssociatedTokenAddressAndAccount,
   getMintDecimals,
   getTickArray,
@@ -392,6 +392,31 @@ function yieldToEventLoop(): Promise<void> {
       setTimeout(resolve, 0);
     }
   });
+}
+
+function getStrategyTokenAtas(strategy: WhirlpoolStrategy, owner: Address) {
+  return [
+    deriveAta({
+      mint: strategy.tokenAMint,
+      owner,
+      tokenProgram: keyOrDefault(strategy.tokenATokenProgram, TOKEN_PROGRAM_ADDRESS),
+    }),
+    deriveAta({
+      mint: strategy.tokenBMint,
+      owner,
+      tokenProgram: keyOrDefault(strategy.tokenBTokenProgram, TOKEN_PROGRAM_ADDRESS),
+    }),
+  ] as const;
+}
+
+function getStrategyAtas(
+  strategy: WhirlpoolStrategy,
+  owner: Address
+): Promise<[shares: Address, tokenA: Address, tokenB: Address]> {
+  return Promise.all([
+    deriveAta({ mint: strategy.sharesMint, owner, tokenProgram: TOKEN_PROGRAM_ADDRESS }),
+    ...getStrategyTokenAtas(strategy, owner),
+  ]);
 }
 
 export class Kamino {
@@ -3085,19 +3110,7 @@ export class Kamino {
       strategyState.strategy.tokenBMint
     );
 
-    const [sharesAta, tokenAAta, tokenBAta] = await Promise.all([
-      getAssociatedTokenAddress(strategyState.strategy.sharesMint, owner.address),
-      getAssociatedTokenAddress(
-        strategyState.strategy.tokenAMint,
-        owner.address,
-        keyOrDefault(strategyState.strategy.tokenATokenProgram, TOKEN_PROGRAM_ADDRESS)
-      ),
-      getAssociatedTokenAddress(
-        strategyState.strategy.tokenBMint,
-        owner.address,
-        keyOrDefault(strategyState.strategy.tokenBTokenProgram, TOKEN_PROGRAM_ADDRESS)
-      ),
-    ]);
+    const [sharesAta, tokenAAta, tokenBAta] = await getStrategyAtas(strategyState.strategy, owner.address);
     this.logger.info(`Shares ATA in withdraw: ${sharesAta.toString()}`);
 
     const sharesAmountInLamports = sharesAmount.mul(
@@ -3506,19 +3519,7 @@ export class Kamino {
     const collateralInfos = await this.getCollateralInfos();
     const scopePricesFeeds = this.getAllScopePriceFeedsForStrategy(strategyState.strategy, collateralInfos);
 
-    const [sharesAta, tokenAAta, tokenBAta] = await Promise.all([
-      getAssociatedTokenAddress(strategyState.strategy.sharesMint, owner),
-      getAssociatedTokenAddress(
-        strategyState.strategy.tokenAMint,
-        owner,
-        keyOrDefault(strategyState.strategy.tokenATokenProgram, TOKEN_PROGRAM_ADDRESS)
-      ),
-      getAssociatedTokenAddress(
-        strategyState.strategy.tokenBMint,
-        owner,
-        keyOrDefault(strategyState.strategy.tokenBTokenProgram, TOKEN_PROGRAM_ADDRESS)
-      ),
-    ]);
+    const [sharesAta, tokenAAta, tokenBAta] = await getStrategyAtas(strategyState.strategy, owner);
 
     const accounts = [
       owner,
@@ -3578,19 +3579,7 @@ export class Kamino {
     const collateralInfos = await this.getCollateralInfos();
     const scopePricesFeeds = this.getAllScopePriceFeedsForStrategy(strategyState.strategy, collateralInfos);
 
-    const [sharesAta, tokenAAta, tokenBAta] = await Promise.all([
-      getAssociatedTokenAddress(strategyState.strategy.sharesMint, owner.address),
-      getAssociatedTokenAddress(
-        strategyState.strategy.tokenAMint,
-        owner.address,
-        keyOrDefault(strategyState.strategy.tokenATokenProgram, TOKEN_PROGRAM_ADDRESS)
-      ),
-      getAssociatedTokenAddress(
-        strategyState.strategy.tokenBMint,
-        owner.address,
-        keyOrDefault(strategyState.strategy.tokenBTokenProgram, TOKEN_PROGRAM_ADDRESS)
-      ),
-    ]);
+    const [sharesAta, tokenAAta, tokenBAta] = await getStrategyAtas(strategyState.strategy, owner.address);
 
     const lamportsA = amountA.mul(new Decimal(10).pow(strategyState.strategy.tokenAMintDecimals.toString()));
     const lamportsB = amountB.mul(new Decimal(10).pow(strategyState.strategy.tokenBMintDecimals.toString()));
@@ -3844,11 +3833,11 @@ export class Kamino {
       initialUserTokenABalance = initialUserTokenBalances.a;
     } else {
       const tokenATokenProgram = await this.getAccountOwner(tokenAMint);
-      const tokenAAta = await getAssociatedTokenAddress(
-        tokenAMint,
+      const tokenAAta = await deriveAta({
+        mint: tokenAMint,
         owner,
-        keyOrDefault(tokenATokenProgram, TOKEN_PROGRAM_ADDRESS)
-      );
+        tokenProgram: keyOrDefault(tokenATokenProgram, TOKEN_PROGRAM_ADDRESS),
+      });
 
       const ataExists = await checkIfAccountExists(this._rpc, tokenAAta);
       if (!ataExists) {
@@ -3862,11 +3851,11 @@ export class Kamino {
       initialUserTokenBBalance = initialUserTokenBalances.b;
     } else {
       const tokenBTokenProgram = await this.getAccountOwner(tokenBMint);
-      const tokenBAta = await getAssociatedTokenAddress(
-        tokenBMint,
+      const tokenBAta = await deriveAta({
+        mint: tokenBMint,
         owner,
-        keyOrDefault(tokenBTokenProgram, TOKEN_PROGRAM_ADDRESS)
-      );
+        tokenProgram: keyOrDefault(tokenBTokenProgram, TOKEN_PROGRAM_ADDRESS),
+      });
 
       const ataExists = await checkIfAccountExists(this._rpc, tokenBAta);
       if (!ataExists) {
@@ -3903,19 +3892,7 @@ export class Kamino {
       throw Error('Token A or B post deposit amount cant be lower than 0.');
     }
 
-    const [sharesAta, tokenAAta, tokenBAta] = await Promise.all([
-      getAssociatedTokenAddress(strategyState.sharesMint, owner.address),
-      getAssociatedTokenAddress(
-        strategyState.tokenAMint,
-        owner.address,
-        keyOrDefault(strategyState.tokenATokenProgram, TOKEN_PROGRAM_ADDRESS)
-      ),
-      getAssociatedTokenAddress(
-        strategyState.tokenBMint,
-        owner.address,
-        keyOrDefault(strategyState.tokenBTokenProgram, TOKEN_PROGRAM_ADDRESS)
-      ),
-    ]);
+    const [sharesAta, tokenAAta, tokenBAta] = await getStrategyAtas(strategyState, owner.address);
 
     let tokenAAtaBalance = initialUserTokenAtaBalances.a;
     let tokenBAtaBalance = initialUserTokenAtaBalances.b;
@@ -4557,89 +4534,36 @@ export class Kamino {
       oldTickArrayLowerOrBaseVaultAuthority = strategyState.tickArrayLower;
       oldTickArrayUpperOrBaseVaultAuthority = strategyState.tickArrayUpper;
     }
-    const [userTokenAAta, userTokenBAta] = await Promise.all([
-      getAssociatedTokenAddress(
-        strategyState.tokenAMint,
-        strategyState.adminAuthority,
-        keyOrDefault(strategyState.tokenATokenProgram, TOKEN_PROGRAM_ADDRESS)
-      ),
-      getAssociatedTokenAddress(
-        strategyState.tokenBMint,
-        strategyState.adminAuthority,
-        keyOrDefault(strategyState.tokenBTokenProgram, TOKEN_PROGRAM_ADDRESS)
+    const [userTokenAAta, userTokenBAta] = await Promise.all(
+      getStrategyTokenAtas(strategyState, strategyState.adminAuthority)
+    );
+
+    // Keep the six vault, destination and remaining-account slots in lockstep.
+    const rewardAccounts = async (vault: Address, decimals: bigint, getMint: () => Address) => {
+      if (!isVaultInitialized(vault, decimals)) {
+        return {
+          vault: strategyState.baseVaultAuthority,
+          ata: strategyState.baseVaultAuthority,
+          mint: strategyState.pool,
+          tokenProgram: TOKEN_PROGRAM_ADDRESS,
+        };
+      }
+      const mint = getMint();
+      const tokenProgram = await this.getAccountOwner(mint);
+      const ata = await deriveAta({ mint, owner: strategyState.adminAuthority, tokenProgram });
+      return { vault, ata, mint, tokenProgram };
+    };
+    const poolReward = (vault: Address, decimals: bigint, collateralId: bigint) =>
+      rewardAccounts(vault, decimals, () => collInfos[Number(collateralId)].mint);
+    const rewards = await Promise.all([
+      poolReward(strategyState.reward0Vault, strategyState.reward0Decimals, strategyState.reward0CollateralId),
+      poolReward(strategyState.reward1Vault, strategyState.reward1Decimals, strategyState.reward1CollateralId),
+      poolReward(strategyState.reward2Vault, strategyState.reward2Decimals, strategyState.reward2CollateralId),
+      ...strategyState.kaminoRewards.map(({ rewardVault, decimals, rewardMint }) =>
+        rewardAccounts(rewardVault, decimals, () => rewardMint)
       ),
     ]);
-
-    const rewardMints = Array(6).fill(strategyState.pool);
-    const rewardTokenPrograms = Array(6).fill(TOKEN_PROGRAM_ADDRESS);
-    let reward0Vault = strategyState.baseVaultAuthority;
-    let userReward0Ata = strategyState.baseVaultAuthority;
-    if (isVaultInitialized(strategyState.reward0Vault, strategyState.reward0Decimals)) {
-      reward0Vault = strategyState.reward0Vault;
-      rewardMints[0] = collInfos[Number(strategyState.reward0CollateralId)].mint;
-      rewardTokenPrograms[0] = await this.getAccountOwner(rewardMints[0]);
-      userReward0Ata = await getAssociatedTokenAddress(
-        rewardMints[0],
-        strategyState.adminAuthority,
-        rewardTokenPrograms[0]
-      );
-    }
-    let reward1Vault = strategyState.baseVaultAuthority;
-    let userReward1Ata = strategyState.baseVaultAuthority;
-    if (isVaultInitialized(strategyState.reward1Vault, strategyState.reward1Decimals)) {
-      reward1Vault = strategyState.reward1Vault;
-      rewardMints[1] = collInfos[Number(strategyState.reward1CollateralId)].mint;
-      rewardTokenPrograms[1] = await this.getAccountOwner(rewardMints[1]);
-      userReward1Ata = await getAssociatedTokenAddress(
-        rewardMints[1],
-        strategyState.adminAuthority,
-        rewardTokenPrograms[1]
-      );
-    }
-    let reward2Vault = strategyState.baseVaultAuthority;
-    let userReward2Ata = strategyState.baseVaultAuthority;
-    if (isVaultInitialized(strategyState.reward2Vault, strategyState.reward2Decimals)) {
-      reward2Vault = strategyState.reward2Vault;
-      rewardMints[2] = collInfos[Number(strategyState.reward2CollateralId)].mint;
-      rewardTokenPrograms[2] = await this.getAccountOwner(rewardMints[2]);
-      userReward2Ata = await getAssociatedTokenAddress(
-        rewardMints[2],
-        strategyState.adminAuthority,
-        rewardTokenPrograms[2]
-      );
-    }
-    let kaminoReward0Vault = strategyState.baseVaultAuthority;
-    const userKaminoReward0Ata = strategyState.baseVaultAuthority;
-    if (isVaultInitialized(strategyState.kaminoRewards[0].rewardVault, strategyState.kaminoRewards[0].decimals)) {
-      kaminoReward0Vault = strategyState.kaminoRewards[0].rewardVault;
-      rewardMints[3] = strategyState.kaminoRewards[0].rewardVault;
-      rewardTokenPrograms[3] = await this.getAccountOwner(rewardMints[3]);
-      userReward0Ata = await getAssociatedTokenAddress(
-        rewardMints[3],
-        strategyState.adminAuthority,
-        rewardTokenPrograms[3]
-      );
-    }
-    let kaminoReward1Vault = strategyState.baseVaultAuthority;
-    const userKaminoReward1Ata = strategyState.baseVaultAuthority;
-    if (isVaultInitialized(strategyState.kaminoRewards[1].rewardVault, strategyState.kaminoRewards[1].decimals)) {
-      kaminoReward1Vault = strategyState.kaminoRewards[1].rewardVault;
-      rewardMints[4] = strategyState.kaminoRewards[1].rewardVault;
-      rewardTokenPrograms[4] = await this.getAccountOwner(rewardMints[4]);
-      userReward1Ata = await getAssociatedTokenAddress(
-        rewardMints[4],
-        strategyState.adminAuthority,
-        rewardTokenPrograms[4]
-      );
-    }
-    let kaminoReward2Vault = strategyState.baseVaultAuthority;
-    const userKaminoReward2Ata = strategyState.baseVaultAuthority;
-    if (isVaultInitialized(strategyState.kaminoRewards[2].rewardVault, strategyState.kaminoRewards[2].decimals)) {
-      kaminoReward2Vault = strategyState.kaminoRewards[2].rewardVault;
-      rewardMints[5] = strategyState.kaminoRewards[2].rewardVault;
-      rewardTokenPrograms[5] = await this.getAccountOwner(rewardMints[5]);
-      userReward2Ata = await getAssociatedTokenAddress(rewardMints[5], admin.address, rewardTokenPrograms[5]);
-    }
+    const [pool0, pool1, pool2, kamino0, kamino1, kamino2] = rewards;
 
     const strategyAccounts = {
       adminAuthority: admin,
@@ -4656,18 +4580,18 @@ export class Kamino {
       poolProgram: poolProgram,
       userTokenAAta,
       userTokenBAta,
-      reward0Vault,
-      reward1Vault,
-      reward2Vault,
-      kaminoReward0Vault,
-      kaminoReward1Vault,
-      kaminoReward2Vault,
-      userReward0Ata,
-      userReward1Ata,
-      userReward2Ata,
-      userKaminoReward0Ata,
-      userKaminoReward1Ata,
-      userKaminoReward2Ata,
+      reward0Vault: pool0.vault,
+      reward1Vault: pool1.vault,
+      reward2Vault: pool2.vault,
+      kaminoReward0Vault: kamino0.vault,
+      kaminoReward1Vault: kamino1.vault,
+      kaminoReward2Vault: kamino2.vault,
+      userReward0Ata: pool0.ata,
+      userReward1Ata: pool1.ata,
+      userReward2Ata: pool2.ata,
+      userKaminoReward0Ata: kamino0.ata,
+      userKaminoReward1Ata: kamino1.ata,
+      userKaminoReward2Ata: kamino2.ata,
       oldTickArrayLowerOrBaseVaultAuthority,
       oldTickArrayUpperOrBaseVaultAuthority,
       pool: strategyState.pool,
@@ -4678,16 +4602,14 @@ export class Kamino {
       tokenBMint: strategyState.tokenBMint,
     };
 
-    let ix = getCloseStrategyInstruction({ ...strategyAccounts }, { programAddress: this.getProgramID() });
-
-    for (let i = 0; i < 6; i++) {
-      ix = appendAccounts(ix, [
-        { address: rewardMints[i], role: AccountRole.READONLY },
-        { address: rewardTokenPrograms[i], role: AccountRole.READONLY },
-      ]);
-    }
-
-    return ix;
+    const ix = getCloseStrategyInstruction(strategyAccounts, { programAddress: this.getProgramID() });
+    return appendAccounts(
+      ix,
+      rewards.flatMap(({ mint, tokenProgram }) => [
+        { address: mint, role: AccountRole.READONLY },
+        { address: tokenProgram, role: AccountRole.READONLY },
+      ])
+    );
   };
 
   getUserTopupVault = async (user: Address): Promise<Address> => {
@@ -5243,7 +5165,11 @@ export class Kamino {
       positionMint.address
     );
 
-    const positionTokenAccount = await getAssociatedTokenAddress(positionMint.address, baseVaultAuthority);
+    const positionTokenAccount = await deriveAta({
+      mint: positionMint.address,
+      owner: baseVaultAuthority,
+      tokenProgram: TOKEN_PROGRAM_ADDRESS,
+    });
 
     const args = {
       tickLowerIndex: BigInt(tickLowerIndex),
@@ -5391,7 +5317,11 @@ export class Kamino {
     const { position, positionBump, protocolPosition, positionMetadata } =
       await this.getMetadataProgramAddressesRaydium(positionMint.address, pool, tickLowerIndex, tickUpperIndex);
 
-    const positionTokenAccount = await getAssociatedTokenAddress(positionMint.address, baseVaultAuthority);
+    const positionTokenAccount = await deriveAta({
+      mint: positionMint.address,
+      owner: baseVaultAuthority,
+      tokenProgram: TOKEN_PROGRAM_ADDRESS,
+    });
 
     const args = {
       tickLowerIndex: BigInt(tickLowerIndex),
@@ -5553,7 +5483,11 @@ export class Kamino {
       positionMetadata,
     } = await this.getMetadataProgramAddressesOrca(position.address);
 
-    const positionTokenAccount = await getAssociatedTokenAddress(position.address, baseVaultAuthority);
+    const positionTokenAccount = await deriveAta({
+      mint: position.address,
+      owner: baseVaultAuthority,
+      tokenProgram: TOKEN_PROGRAM_ADDRESS,
+    });
 
     const args = {
       tickLowerIndex: BigInt(tickLowerIndex),
